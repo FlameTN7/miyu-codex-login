@@ -6,6 +6,7 @@ const threadId='T', turnId='R';
 const notify=(method,p)=>send({method,params:{threadId,turnId,...p}});
 assert(!process.env.OPENAI_API_KEY && !process.env.CODEX_API_KEY);
 assert(process.env.CODEX_HOME.endsWith('/codex'));
+let tools,history=[];
 const mode=process.env.CODEX_HOME.split('/').at(-2);
 if (!process.argv.includes('app-server')) process.exit(0);
 require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
@@ -19,11 +20,45 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     case 'model/list': return ok({data:[{id:'mock',model:'mock'}]});
     case 'thread/start':
       assert(p.ephemeral && p.sandbox==='read-only' && p.modelProvider==='openai');
-      return ok({thread:{id:threadId}});
+      assert.deepEqual(p.environments,[]);
+      assert(p.isolatedDynamicTools);
+      tools=p.dynamicTools;
+      return ok({isolatedDynamicTools:mode!=='old',modelProvider:'openai',
+        thread:{id:threadId,ephemeral:true,environments:[]}});
+    case 'thread/inject_items':
+      history=p.items;
+      assert(!JSON.stringify(history).includes('private-secret'));
+      return ok({});
     case 'turn/start': {
       const prompt=p.input[0].text;
       assert(!prompt.includes('private-secret'));
+      assert.deepEqual(p.environments,[]);
+      const tool=(name,args)=>send({id:4,method:'item/tool/call',
+        params:{threadId,turnId,tool:name,arguments:args}});
+      if (prompt==='early-test') tool('lookup',{q:'sample'});
       ok({turn:{id:turnId}});
+      if (prompt==='early-test') return;
+      if (prompt==='bad-test') return tool('not_registered',{});
+      if (prompt==='invalid-test') return tool('lookup',[]);
+      if (prompt==='tool-test') {
+        assert.equal(tools[0].inputSchema.type,'object');
+        notify('item/agentMessage/delta',{itemId:'i',delta:'checking'});
+        return tool('lookup',{q:'example'});
+      }
+      if (prompt==='resume-test') {
+        assert.equal(history[0].role,'user');
+        assert.deepEqual(history.slice(1),[
+          {type:'function_call',name:'lookup',arguments:'{}',call_id:'call_5_1'},
+          {type:'function_call_output',call_id:'call_5_1',output:'Tool error: denied'}]);
+      }
+      if (prompt.includes('miyu-roundtrip')) {
+        const available=tools.find(t=>t.name==='miyu_probe');
+        if (available) return tool(available.name,{});
+        notify('item/agentMessage/delta',{itemId:'i',delta:tools.map(t=>t.name).join(',')});
+      }
+      if (history.some(x=>x.type==='function_call_output')) {
+        notify('item/agentMessage/delta',{itemId:'i',delta:'RESULT='+history.filter(x=>x.type==='function_call_output').at(-1).output});
+      }
       if(prompt.includes('hang-test')) return;
       if(prompt.includes('limit-test')) return notify('turn/completed',{turn:{id:turnId,status:'failed',error:{codexErrorInfo:'usageLimitExceeded'}}});
       for(const delta of ['模拟','成功']) notify('item/agentMessage/delta',{itemId:'i',delta});

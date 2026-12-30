@@ -1,17 +1,17 @@
-# 适用于Miyu 的 Codex 个人订阅登录插件
+# 适用于 Miyu 的 Codex 个人订阅登录插件
 
-Sign in with ChatGPT to use your plan’s Codex allowance for streaming text chat in Miyu and check usage limits.
+Use your ChatGPT plan’s Codex allowance in Miyu. Miyu handles tool approvals and execution.
 
-在 Miyu 中使用你的Codex额度
+在 Miyu 中使用你的 Codex 额度。插件只提供模型，工具审批和执行都由 Miyu 负责。
 
 ## 安装与登录
 
-适用于 Linux 和 macOS。准备 Miyu、Node.js 20+ 和最新版官方 [Codex CLI](https://developers.openai.com/codex/cli/)。确保运行 Miyu 核心的用户也能在 PATH 里找到 node 和 codex。通过 npm 安装 CLI 可运行 `npm install -g @openai/codex`。
+适用于 Linux 和 macOS。准备 Miyu、Node.js 20+ 和官方 [Codex CLI](https://developers.openai.com/codex/cli/) 0.180.0 或兼容版本。确保运行 Miyu 核心的用户也能在 PATH 里找到 node 和 codex。通过 npm 安装 CLI 可运行 `npm install -g @openai/codex`。
 
 在安装包所在目录执行，查看并批准模型驱动和网络权限。
 
 ```sh
-miyu pkg install ./codex-login-0.1.0.miyu
+miyu pkg install ./codex-login-0.2.0.miyu
 miyu pkg enable codex-login
 miyu codex-login login
 miyu codex-login status
@@ -33,9 +33,9 @@ limits 展示默认 Codex 额度窗口。要停止使用，先切回其他模型
 
 ## 数据与边界
 
-- 使用 [Codex App Server](https://developers.openai.com/codex/app-server/) 的本地 stdio 协议，客户端名为 miyu_codex_login。登录、刷新和注销交给[官方 CLI](https://developers.openai.com/codex/auth/)。以包的 MIYU_STATE_DIR/codex 为独立 CODEX_HOME，限制新文件权限。不要共享或提交此目录。插件不解析令牌文件，不使用网页 Cookie，不接收 API Key。每次先检查 account/read 返回 chatgpt 才继续。
-- Miyu 可能把辅助请求发给聊天模型，请检查模型分配、定时任务和其他人访问 Miyu 的权限。驱动自身无法鉴别消息来自哪位用户。
-- 已在 Linux x86_64 使用 Miyu 2026.12.10 验证打包、安装、完整性和模拟对话。
+- 通过官方 [Codex App Server](https://developers.openai.com/codex/app-server/) 登录和请求模型。登录信息由 CLI 保存在包的独立目录中，请勿共享。
+- 使用实验性工具隔离接口。每次只返回一个工具请求，后续由 Miyu 决定。无法确认隔离时停止调用。
+- 支持文本和流式回复。会话上下文和工具结果会发送给模型，请留意共享会话和定时任务的额度消耗。
 
 ## 开发
 

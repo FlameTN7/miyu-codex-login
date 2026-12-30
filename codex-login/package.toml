@@ -1,8 +1,8 @@
 [package]
-version = "0.1.0"
+version = "0.2.0"
 protocol = [1, 1]
 name = { zh = "Codex 个人登录", en = "Personal Codex login" }
-summary = { zh = "通过本机 Codex CLI 使用 ChatGPT 登录，支持文本对话。需 Node.js 20+。", en = "Text chat via local Codex CLI with ChatGPT sign-in. Requires Node.js 20+." }
+summary = { zh = "通过本机 Codex CLI 使用 ChatGPT 登录，工具由 Miyu 执行。需 Node.js 20+。", en = "ChatGPT sign-in via Codex CLI with tools run by Miyu. Requires Node.js 20+." }
 systems = ["linux", "macos"]
 icon = "key-round"
 

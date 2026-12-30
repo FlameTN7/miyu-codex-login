@@ -6,7 +6,7 @@ const {join} = require('node:path');
 const {tmpdir} = require('node:os');
 const {createInterface} = require('node:readline');
 
-const version = '0.1.0';
+const version = '0.2.0';
 const loginHint = '请先运行 miyu codex-login login，使用 ChatGPT 登录。';
 const send = data => process.stdout.write(JSON.stringify({jsonrpc:'2.0', ...data})+'\n');
 const failure = (message, kind='unclassified') => Object.assign(new Error(message), {kind});
@@ -37,7 +37,8 @@ function classify(err) {
 async function withServer(signal, work) {
   const cwd = mkdtempSync(join(tmpdir(), 'miyu-codex-'));
   const child = spawn('codex', [...settings,'-c','features.shell_tool=false',
-    '-c','features.multi_agent=false','-c','web_search="disabled"','app-server'],
+    '-c','features.multi_agent=false','-c','features.hooks=false',
+    '-c','features.plugins=false','-c','features.apps=false','-c','features.skip_host_skill_discovery=true','-c','web_search="disabled"','app-server'],
     {cwd, detached:true, env:environment(), stdio:['pipe','pipe','ignore']});
   const lines = createInterface({input:child.stdout});
   const iterator = lines[Symbol.asyncIterator]();
@@ -61,9 +62,9 @@ async function withServer(signal, work) {
     const line = await iterator.next();
     if (line.done || signal.aborted) throw failure('Codex 已断开，请检查 codex 是否在 PATH 中。');
     const msg = JSON.parse(line.value);
-    if (msg.method && msg.id != null) {
+    if (msg.method && msg.id != null && msg.method !== 'item/tool/call') {
       write({id:msg.id, error:{code:-32601,message:'Unsupported server request'}});
-      throw failure('文本驱动不接受额外授权或工具请求。');
+      throw failure('驱动拒绝了额外授权请求。');
     }
     return msg;
   }
@@ -73,15 +74,19 @@ async function withServer(signal, work) {
     write({method,id,params});
     while (true) {
       const msg = await read();
-      if (msg.id === id) {
-        if (msg.error) throw classify(msg.error);
+      if (!msg.method && msg.id === id) {
+        if (msg.error) {
+          if (method==='thread/start' && msg.error.code===-32602)
+            throw failure('请检查工具定义并使用支持工具隔离的 Codex CLI（已测试 0.180.0）。');
+          throw classify(msg.error);
+        }
         return msg.result;
       }
       if (method === 'turn/start') events.push(msg);
     }
   }
   try {
-    await rpc('initialize',{clientInfo:{name:'miyu_codex_login',title:'Miyu Codex Login',version}});
+    await rpc('initialize',{capabilities:{experimentalApi:true},clientInfo:{name:'miyu_codex_login',title:'Miyu Codex Login',version}});
     write({method:'initialized'});
     const {account} = await rpc('account/read',{refreshToken:false});
     if (account?.type !== 'chatgpt') throw failure(loginHint,'auth');
@@ -99,31 +104,61 @@ async function models({rpc}) {
   do {
     const page = await rpc('model/list',{cursor,limit:100});
     for (const m of page.data) {
-      if (!m.hidden) models.push({id:m.model || m.id, tools:false, vision:false});
+      if (!m.hidden) models.push({id:m.model || m.id, tools:true, vision:false});
     }
     cursor = page.nextCursor;
   } while (cursor);
   return {models};
 }
 
-function transcript(request) {
-  const history = request.messages.map(({role,blocks})=>({
-    role, text:blocks.filter(b=>b.type==='text').map(b=>b.text).join('\n')
-  })).filter(m=>m.text);
-  if (request.tail) history.push({role:'user', text:request.tail});
-  if (!history.length) throw failure('仅支持文本消息。');
-  return JSON.stringify(history);
+// Keep the tool call IDs assigned by Miyu. Never pass private blocks or reasoning.
+function conversation({messages,tail}) {
+  const items = [];
+  const words = blocks => blocks.filter(b=>b.type==='text').map(b=>b.text).join('\n');
+  for (const {role,blocks,call_id,error} of messages) {
+    if (role==='tool') {
+      items.push({type:'function_call_output',call_id,
+        output:(error ? 'Tool error: ' : '') + words(blocks)});
+      continue;
+    }
+    for (const block of blocks) {
+      if (role==='assistant' && block.type==='tool_call') {
+        items.push({type:'function_call',call_id:block.call_id,
+          name:block.name,arguments:block.args});
+      } else if (block.type==='text' && block.text) {
+        const type = role==='assistant' ? 'output_text' : 'input_text';
+        items.push({type:'message',role,content:[{type,text:block.text}]});
+      }
+    }
+  }
+  const last = items.at(-1);
+  if (!last && !tail) throw failure('没有可发送的文本。');
+  // turn/start requires user input even after an injected tool result.
+  const text = tail || (last?.role==='user' ? items.pop().content[0].text :
+    'Continue from the preceding conversation and any tool results.');
+  return {items,input:[{type:'text',text,text_elements:[]}]};
 }
 
 async function chat({rpc,next,cwd}, {request,params,call}) {
-  const input = [{type:'text',text:transcript(request),text_elements:[]}];
-  const {thread} = await rpc('thread/start',{
+  const {items,input} = conversation(request);
+  const dynamicTools = (request.tools || []).map(({name,description,parameters})=>({
+    type:'function',name,description,inputSchema:parameters,deferLoading:false
+  }));
+  const session = await rpc('thread/start',{
     model:params.model, modelProvider:'openai', cwd, ephemeral:true,
-    sandbox:'read-only', approvalPolicy:'never',
-    developerInstructions:[request.system,
-      'Respond to the latest user request in the JSON transcript. Answer in text only. Do not use tools or access files.'].join('\n')
+    sandbox:'read-only', approvalPolicy:'never', environments:[],
+    isolatedDynamicTools:true, dynamicTools,
+    baseInstructions:request.system || 'Assist the user.',
+    developerInstructions:'Miyu executes tools. Request at most one tool per response and wait for its result.'
   });
-  const {turn} = await rpc('turn/start',{threadId:thread.id,input});
+  const {thread} = session;
+  if (session.isolatedDynamicTools !== true || thread?.ephemeral !== true ||
+      !Array.isArray(thread.environments) || thread.environments.length ||
+      session.modelProvider !== 'openai') {
+    throw failure('未确认工具隔离，已停止请求。请升级官方 Codex CLI 至 0.180.0 或兼容版本。');
+  }
+  if (items.length) await rpc('thread/inject_items',{threadId:thread.id,items});
+  const {turn} = await rpc('turn/start',{threadId:thread.id,input,environments:[]});
   let started = false, usage;
   const seen = new Set();
   const emit = (...deltas)=>send({method:'driver.delta',params:{call,deltas}});
@@ -136,7 +171,21 @@ async function chat({rpc,next,cwd}, {request,params,call}) {
     emit({text:{index:0,text}});
   }
   while (true) {
-    const {method,params:p} = await next();
+    const {id,method,params:p} = await next();
+    if (method==='item/tool/call') {
+      if (id==null || p?.threadId!==thread.id || p.turnId!==turn.id ||
+          p.namespace!=null || !dynamicTools.some(t=>t.name===p.tool) ||
+          !p.arguments || typeof p.arguments!=='object' || Array.isArray(p.arguments)) {
+        throw failure('已拒绝本轮未授权或格式错误的工具请求。');
+      }
+      // End the isolated server instead of acknowledging or executing the call.
+      // Only Miyu can run it and initiate the next driver.call.
+      const index = started ? 1 : 0;
+      if (started) emit({end:{index:0}});
+      emit({start:{index,kind:{tool_call:{name:p.tool}}}},
+           {text:{index,text:JSON.stringify(p.arguments)}},{end:{index}});
+      return {usage};
+    }
     if (p?.threadId !== thread.id || (p.turnId && p.turnId !== turn.id)) continue;
     if (method==='item/agentMessage/delta') append(p.itemId,p.delta);
     if (method==='item/completed' && p.item.type==='agentMessage' && !seen.has(p.item.id))

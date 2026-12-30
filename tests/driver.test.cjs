@@ -52,8 +52,47 @@ test('cancel and stream independent calls',async t=>{
 test('models and quota',async t=>{
   const {ask,read,write}=await start(t);
   write({id:2,method:'driver.models',params:{}});
-  assert.deepEqual((await read()).result.models,[{id:'mock',tools:false,vision:false}]);
+  assert.deepEqual((await read()).result.models,[{id:'mock',tools:true,vision:false}]);
   ask('c','limit-test');
   assert.equal((await read()).result.error.class,'quota');
   assert.match(execFileSync(bin,['limits'],{env:env(t,'ok'),encoding:'utf8'}),/12%/);
+});
+
+function request(write,text,messages=[]) {
+  const tools=[{name:'lookup',description:'Look up a term',parameters:{type:'object'}}];
+  write({id:5,method:'driver.call',params:{call:'k',params:{model:'mock'},
+    request:{system:'Miyu',tools,messages:[...messages,{role:'user',blocks:[{type:'text',text}]}]}}});
+}
+
+for (const prompt of ['early-test','tool-test']) test(prompt,async t=>{
+  const {write,read}=await start(t);
+  request(write,prompt);
+  const index=prompt==='early-test'?0:1;
+  if(index) {
+    for(const key of ['start','text','end']) assert.equal((await read()).params.deltas[0][key].index,0);
+  }
+  const {params}=await read();
+  assert.deepEqual(params.deltas,[
+    {start:{index,kind:{tool_call:{name:'lookup'}}}},
+    {text:{index,text:JSON.stringify({q:index?'example':'sample'})}},{end:{index}}]);
+  assert.deepEqual(await read(),{jsonrpc:'2.0',id:5,result:{}});
+});
+
+for (const prompt of ['bad-test','invalid-test','old']) test('block '+prompt,async t=>{
+  const {write,read}=await start(t,prompt);
+  request(write,prompt);
+  const result=(await read()).result;
+  assert.equal(result.error.class,'unclassified');
+  if (prompt==='old') assert.match(result.error.message,/隔离/);
+});
+
+test('preserve roles, tool IDs and errors across calls',async t=>{
+  const {write,read}=await start(t);
+  request(write,'resume-test',[
+    {role:'user',blocks:[{type:'text',text:'test'}]},
+    {role:'assistant',blocks:[{type:'tool_call',call_id:'call_5_1',name:'lookup',args:'{}',private:'private-secret'}]},
+    {role:'tool',call_id:'call_5_1',error:true,blocks:[{type:'text',text:'denied'}]}
+  ]);
+  assert.equal((await read()).params.deltas[0].start.kind,'text');
+  while(!(await read()).result) {}
 });
