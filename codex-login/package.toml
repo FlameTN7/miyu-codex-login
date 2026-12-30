@@ -1,0 +1,27 @@
+[package]
+version = "0.1.0"
+protocol = [1, 1]
+name = { zh = "Codex 个人登录", en = "Personal Codex login" }
+summary = { zh = "通过本机 Codex CLI 使用 ChatGPT 登录，支持文本对话。需 Node.js 20+。", en = "Text chat via local Codex CLI with ChatGPT sign-in. Requires Node.js 20+." }
+systems = ["linux", "macos"]
+icon = "key-round"
+
+[command]
+name = "codex-login"
+program = "miyu-codex"
+about = { zh = "管理独立的 Codex 登录", en = "Manage a separate Codex login" }
+
+[process]
+args = ["serve"]
+start = "manual"
+capabilities = ["model.driver", "network"]
+
+[[driver]]
+name = "codex"
+key = "none"
+base_url = "none"
+cache = "best_effort"
+
+[providers.codex-login]
+name = { zh = "Codex（ChatGPT 登录）", en = "Codex (ChatGPT login)" }
+driver = "codex-login/codex"

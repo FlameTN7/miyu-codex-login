@@ -1,0 +1,36 @@
+#!/usr/bin/env node
+'use strict';
+const assert = require('node:assert/strict');
+const send = m=>console.log(JSON.stringify(m));
+const threadId='T', turnId='R';
+const notify=(method,p)=>send({method,params:{threadId,turnId,...p}});
+assert(!process.env.OPENAI_API_KEY && !process.env.CODEX_API_KEY);
+assert(process.env.CODEX_HOME.endsWith('/codex'));
+const mode=process.env.CODEX_HOME.split('/').at(-2);
+if (!process.argv.includes('app-server')) process.exit(0);
+require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
+  const {method,id,params:p}=JSON.parse(line);
+  const ok=result=>send({id,result});
+  switch(method){
+    case 'initialize': return ok({userAgent:'mock'});
+    case 'initialized': return;
+    case 'account/read': return ok({account:mode==='none'?null:{type:mode==='api'?'apiKey':'chatgpt'}});
+    case 'account/rateLimits/read': return ok({rateLimits:{primary:{usedPercent:12,windowDurationMins:300}}});
+    case 'model/list': return ok({data:[{id:'mock',model:'mock'}]});
+    case 'thread/start':
+      assert(p.ephemeral && p.sandbox==='read-only' && p.modelProvider==='openai');
+      return ok({thread:{id:threadId}});
+    case 'turn/start': {
+      const prompt=p.input[0].text;
+      assert(!prompt.includes('private-secret'));
+      ok({turn:{id:turnId}});
+      if(prompt.includes('hang-test')) return;
+      if(prompt.includes('limit-test')) return notify('turn/completed',{turn:{id:turnId,status:'failed',error:{codexErrorInfo:'usageLimitExceeded'}}});
+      for(const delta of ['模拟','成功']) notify('item/agentMessage/delta',{itemId:'i',delta});
+      notify('item/completed',{item:{type:'agentMessage',id:'i',text:'模拟成功'}});
+      notify('thread/tokenUsage/updated',{tokenUsage:{total:{inputTokens:24,cachedInputTokens:4,outputTokens:10,reasoningOutputTokens:2},last:{totalTokens:34}}});
+      return notify('turn/completed',{turn:{id:turnId,status:'completed'}});
+    }
+    default: throw Error('unexpected method');
+  }
+});

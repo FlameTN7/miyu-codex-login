@@ -1,0 +1,4 @@
+*.miyu
+*.miyu.json
+*.zip
+node_modules/

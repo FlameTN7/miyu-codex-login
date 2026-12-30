@@ -1,0 +1,223 @@
+#!/usr/bin/env node
+'use strict';
+const {spawn, spawnSync} = require('node:child_process');
+const {mkdirSync, mkdtempSync, rmSync} = require('node:fs');
+const {join} = require('node:path');
+const {tmpdir} = require('node:os');
+const {createInterface} = require('node:readline');
+
+const version = '0.1.0';
+const loginHint = '请先运行 miyu codex-login login，使用 ChatGPT 登录。';
+const send = data => process.stdout.write(JSON.stringify({jsonrpc:'2.0', ...data})+'\n');
+const failure = (message, kind='unclassified') => Object.assign(new Error(message), {kind});
+const settings = ['-c','forced_login_method="chatgpt"', '-c','model_provider="openai"'];
+
+function environment() {
+  const home = join(process.env.MIYU_STATE_DIR, 'codex');
+  mkdirSync(home, {recursive:true, mode:0o700});
+  const env = {CODEX_HOME:home};
+  for (const key of ['PATH','HOME','LANG','USER','TMPDIR','DISPLAY','WAYLAND_DISPLAY',
+    'XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','HTTPS_PROXY','HTTP_PROXY','NO_PROXY',
+    'SSL_CERT_FILE','SSL_CERT_DIR','NODE_EXTRA_CA_CERTS']) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return env;
+}
+
+function classify(err) {
+  const info = JSON.stringify(err || {});
+  if (/unauthorized|401|authenticat/i.test(info)) return failure(loginHint,'auth');
+  if (/usageLimitExceeded|quota/i.test(info)) return failure('Codex 可用额度不足。','quota');
+  if (/rateLimit|429/i.test(info)) return failure('Codex 请求频率受限。','rate_limited');
+  if (/contextWindowExceeded/i.test(info)) return failure('请缩短对话。','context_too_long');
+  return failure('Codex 请求失败，请检查登录、模型权限和 CLI 版本。');
+}
+
+// One stdio server per request. Never mix accounts, threads or concurrent streams.
+async function withServer(signal, work) {
+  const cwd = mkdtempSync(join(tmpdir(), 'miyu-codex-'));
+  const child = spawn('codex', [...settings,'-c','features.shell_tool=false',
+    '-c','features.multi_agent=false','-c','web_search="disabled"','app-server'],
+    {cwd, detached:true, env:environment(), stdio:['pipe','pipe','ignore']});
+  const lines = createInterface({input:child.stdout});
+  const iterator = lines[Symbol.asyncIterator]();
+  let stopped = false;
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    lines.close();
+    // npm's codex launcher may have a native child still holding the pipes.
+    if (child.pid) {
+      try { process.kill(-child.pid, 'SIGKILL'); }
+      catch (e) { if (e.code !== 'ESRCH') child.kill('SIGKILL'); }
+    }
+  }
+  child.once('error', stop);
+  child.stdin.on('error', stop);
+  signal.addEventListener('abort', stop, {once:true});
+  let seq = 0;
+  const write = msg => child.stdin.write(JSON.stringify(msg)+'\n');
+  async function read() {
+    const line = await iterator.next();
+    if (line.done || signal.aborted) throw failure('Codex 已断开，请检查 codex 是否在 PATH 中。');
+    const msg = JSON.parse(line.value);
+    if (msg.method && msg.id != null) {
+      write({id:msg.id, error:{code:-32601,message:'Unsupported server request'}});
+      throw failure('文本驱动不接受额外授权或工具请求。');
+    }
+    return msg;
+  }
+  const events = [];
+  async function rpc(method, params) {
+    const id = ++seq;
+    write({method,id,params});
+    while (true) {
+      const msg = await read();
+      if (msg.id === id) {
+        if (msg.error) throw classify(msg.error);
+        return msg.result;
+      }
+      if (method === 'turn/start') events.push(msg);
+    }
+  }
+  try {
+    await rpc('initialize',{clientInfo:{name:'miyu_codex_login',title:'Miyu Codex Login',version}});
+    write({method:'initialized'});
+    const {account} = await rpc('account/read',{refreshToken:false});
+    if (account?.type !== 'chatgpt') throw failure(loginHint,'auth');
+    return await work({rpc, next:()=>events.shift() || read(), cwd});
+  } finally {
+    signal.removeEventListener('abort', stop);
+    stop();
+    rmSync(cwd,{recursive:true,force:true});
+  }
+}
+
+async function models({rpc}) {
+  const models = [];
+  let cursor;
+  do {
+    const page = await rpc('model/list',{cursor,limit:100});
+    for (const m of page.data) {
+      if (!m.hidden) models.push({id:m.model || m.id, tools:false, vision:false});
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
+  return {models};
+}
+
+function transcript(request) {
+  const history = request.messages.map(({role,blocks})=>({
+    role, text:blocks.filter(b=>b.type==='text').map(b=>b.text).join('\n')
+  })).filter(m=>m.text);
+  if (request.tail) history.push({role:'user', text:request.tail});
+  if (!history.length) throw failure('仅支持文本消息。');
+  return JSON.stringify(history);
+}
+
+async function chat({rpc,next,cwd}, {request,params,call}) {
+  const input = [{type:'text',text:transcript(request),text_elements:[]}];
+  const {thread} = await rpc('thread/start',{
+    model:params.model, modelProvider:'openai', cwd, ephemeral:true,
+    sandbox:'read-only', approvalPolicy:'never',
+    developerInstructions:[request.system,
+      'Respond to the latest user request in the JSON transcript. Answer in text only. Do not use tools or access files.'].join('\n')
+  });
+  const {turn} = await rpc('turn/start',{threadId:thread.id,input});
+  let started = false, usage;
+  const seen = new Set();
+  const emit = (...deltas)=>send({method:'driver.delta',params:{call,deltas}});
+  function append(id,text) {
+    if (!text) return;
+    if (!started) emit({start:{index:0,kind:'text'}});
+    else if (!seen.has(id)) text='\n\n'+text;
+    started=true;
+    seen.add(id);
+    emit({text:{index:0,text}});
+  }
+  while (true) {
+    const {method,params:p} = await next();
+    if (p?.threadId !== thread.id || (p.turnId && p.turnId !== turn.id)) continue;
+    if (method==='item/agentMessage/delta') append(p.itemId,p.delta);
+    if (method==='item/completed' && p.item.type==='agentMessage' && !seen.has(p.item.id))
+      append(p.item.id,p.item.text);
+    if (method==='thread/tokenUsage/updated') {
+      const u = p.tokenUsage.total;
+      const written = u.cacheWriteInputTokens ?? 0;
+      usage={uncached:Math.max(0,u.inputTokens-u.cachedInputTokens-written),
+        cache_read:u.cachedInputTokens,cache_write:written,
+        output:u.outputTokens,reasoning:u.reasoningOutputTokens,context:p.tokenUsage.last?.totalTokens};
+    }
+    if (method==='turn/completed' && p.turn.id===turn.id) {
+      if (started) emit({end:{index:0}});
+      if (p.turn.status!=='completed') throw classify(p.turn.error);
+      if (!started) throw failure('Codex 未返回文本。');
+      return {usage};
+    }
+  }
+}
+
+async function serve() {
+  const jobs = new Map();
+  async function handle({id,method,params}) {
+    const listing = method==='driver.models';
+    const key = listing ? Symbol() : params.call;
+    const controller = new AbortController();
+    jobs.set(key,controller);
+    const timer = setTimeout(()=>controller.abort(),listing ? 25000 : 600000);
+    try {
+      const result = await withServer(controller.signal,listing ? models : api=>chat(api,params));
+      if (jobs.has(key)) send({id,result});
+    } catch (e) {
+      const message = controller.signal.aborted ? 'Codex 请求超时。' :
+        e.kind ? e.message : 'Codex 协议错误，请升级 CLI。';
+      if (jobs.has(key)) send(listing ? {id,error:{code:-32000,message}} :
+        {id,result:{error:{class:e.kind || 'unclassified',message}}});
+    } finally {
+      clearTimeout(timer);
+      jobs.delete(key);
+    }
+  }
+  send({id:'hello',method:'hello',params:{protocol:[1,1],head:{kind:'codex-login',version}}});
+  for await (const line of createInterface({input:process.stdin})) {
+    const msg = JSON.parse(line);
+    if (msg.id==='hello' && msg.error) {process.exitCode=1; break;}
+    if (msg.method==='driver.cancel') {
+      jobs.get(msg.params.call)?.abort();
+      jobs.delete(msg.params.call);
+    } else if (['driver.call','driver.models'].includes(msg.method)) void handle(msg);
+    else if (msg.method && msg.id!=null) send({id:msg.id,error:{code:-32601,message:'Unknown method'}});
+  }
+  for (const job of jobs.values()) job.abort();
+  jobs.clear();
+}
+
+async function main(cmd) {
+  process.umask(0o077);
+  if (cmd==='serve') return serve();
+  if (cmd==='limits') {
+    const {rateLimits} = await withServer(AbortSignal.timeout(25000),
+      ({rpc})=>rpc('account/rateLimits/read'));
+    const windows = [rateLimits.primary,rateLimits.secondary].filter(Boolean);
+    if (!windows.length) console.log('Codex 未提供额度窗口。');
+    for (const w of windows) {
+      const reset = w.resetsAt ? new Date(w.resetsAt*1000).toLocaleString() : '未知';
+      console.log(`${w.windowDurationMins ?? '?'} 分钟内已用 ${w.usedPercent}%，重置时间 ${reset}`);
+    }
+    return;
+  }
+  if (cmd==='models' || cmd==='status') {
+    const result = await withServer(AbortSignal.timeout(25000),cmd==='models' ? models : ()=>true);
+    console.log(cmd==='models' ? result.models.map(m=>'codex-login/'+m.id).join('\n') : 'ChatGPT 已登录');
+    return;
+  }
+  const args = {login:['login'],device:['login','--device-auth'],logout:['logout']};
+  if (!Object.hasOwn(args,cmd)) return console.log('miyu codex-login login | device | status | limits | models | logout');
+  const r = spawnSync('codex',[...settings,...args[cmd]],{cwd:process.env.MIYU_STATE_DIR,env:environment(),stdio:'inherit'});
+  if (r.error) throw failure('未找到官方 Codex CLI，请检查 PATH。');
+  process.exitCode=r.status ?? 1;
+}
+main(process.argv[2]).catch(e=>{
+  console.error(e.kind ? e.message : '请通过 Miyu 启动并检查 Codex CLI。');
+  process.exitCode=1;
+});
